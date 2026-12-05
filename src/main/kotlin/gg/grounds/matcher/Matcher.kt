@@ -55,6 +55,11 @@ constructor(
     fun tick() {
         val now = Instant.now()
         try {
+            queue.expireLegacyGuards(LEGACY_GUARD_BATCH)
+        } catch (e: Exception) {
+            log.error("Failed to expire legacy player guards (batchSize=$LEGACY_GUARD_BATCH)", e)
+        }
+        try {
             // Learn what other replicas registered and removed before deciding what to tick.
             modes.resync()
         } catch (e: Exception) {
@@ -91,12 +96,8 @@ constructor(
         // to do it on the write path.
         metrics.ensureQueueDepthGauge(mode.modeId) { queue.queueDepth(mode.modeId) }
 
-        val needed = mode.minPlayers
-        // Cheap early out: most ticks on most modes have nobody waiting.
-        if (queue.queueDepth(mode.modeId) < needed) return 0
-
-        val tickets = snapshot(mode)
-        if (tickets.size < needed) return 0
+        val tickets = queue.snapshot(mode.modeId, SNAPSHOT_LIMIT, SNAPSHOT_SCAN_LIMIT)
+        if (tickets.size < mode.minPlayers) return 0
 
         val proposals = withUniqueShortIds(matchFunction.propose(mode, tickets, now))
         var committed = 0
@@ -241,9 +242,6 @@ constructor(
         }
     }
 
-    private fun snapshot(mode: ModeConfig): List<Ticket> =
-        queue.queuedTicketIdsByWait(mode.modeId, SNAPSHOT_LIMIT).mapNotNull { queue.findTicket(it) }
-
     companion object {
         private val log: Logger = Logger.getLogger(Matcher::class.java)
 
@@ -259,5 +257,9 @@ constructor(
          * also the fair order.
          */
         private const val SNAPSHOT_LIMIT = 200
+
+        // Look past one full page of expired IDs. Pruning makes room for the next tick.
+        private const val SNAPSHOT_SCAN_LIMIT = SNAPSHOT_LIMIT * 2
+        private const val LEGACY_GUARD_BATCH = 32
     }
 }
