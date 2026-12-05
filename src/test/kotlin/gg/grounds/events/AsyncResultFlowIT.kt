@@ -7,8 +7,11 @@ import gg.grounds.api.UnknownMatchException
 import gg.grounds.domain.MatchRecordRepository
 import gg.grounds.domain.PlayerPlacement
 import gg.grounds.domain.RatingRepository
+import gg.grounds.leaderboard.LeaderboardClient
+import gg.grounds.persistence.ScoreDeliveryOutbox
 import gg.grounds.support.StreamInfra
 import io.micrometer.core.instrument.MeterRegistry
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import io.nats.client.Connection
 import io.nats.client.Nats
 import io.nats.client.api.DiscardPolicy
@@ -22,6 +25,7 @@ import io.quarkus.test.junit.TestProfile
 import jakarta.inject.Inject
 import java.time.Duration
 import java.util.UUID
+import javax.sql.DataSource
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -55,6 +59,7 @@ class AsyncResultFlowIT {
                 "grounds.match.result.consumer.stream" to STREAM,
                 "grounds.match.result.consumer.retry-delay" to "200ms",
                 "grounds.match.leaderboard.transport" to "jetstream",
+                "grounds.match.score-delivery.retry-delay" to "5m",
             )
     }
 
@@ -72,10 +77,18 @@ class AsyncResultFlowIT {
 
     @Inject lateinit var registry: MeterRegistry
 
+    @Inject lateinit var scoreWorker: ScoreDeliveryWorker
+    @Inject lateinit var outbox: ScoreDeliveryOutbox
+    @Inject lateinit var leaderboard: LeaderboardClient
+    @Inject lateinit var database: DataSource
+
     private lateinit var nats: Connection
 
     @BeforeEach
     fun setUp() {
+        database.connection.use { c ->
+            c.createStatement().use { it.execute("TRUNCATE score_delivery_outbox") }
+        }
         nats = Nats.connect(StreamInfra.natsUrl())
         val jsm = nats.jetStreamManagement()
         listOf(STREAM, SCORES).forEach { runCatching { jsm.deleteStream(it) } }
@@ -119,11 +132,79 @@ class AsyncResultFlowIT {
         while (System.nanoTime() < deadline && idle < 3) {
             if (consumer.drain() == 0) idle++ else idle = 0
         }
+        scoreWorker.poll()
     }
 
     private fun consumed(outcome: String) =
         registry.find("match.result.consumer.messages").tag("outcome", outcome).counter()?.count()
             ?: 0.0
+
+    @Test
+    fun `a committed result survives a stopped score publisher and a reporter replay`() {
+        val (matchId, players) = formRankedMatch()
+        val placed = placements(players)
+        assertTrue(results.applySubmitted(matchId, placed, "normal_finish").rated)
+        assertFalse(results.applySubmitted(matchId, placed, "normal_finish").applied)
+        assertEquals(0, messages(SCORES), "result acceptance must finish without a publisher")
+        val restarted =
+            ScoreDeliveryWorker(
+                ScoreDeliveryOutbox(database, "jetstream"),
+                leaderboard,
+                SimpleMeterRegistry(),
+                batchSize = 1,
+                lease = Duration.ofSeconds(30),
+                initialDelay = Duration.ofSeconds(2),
+                retention = Duration.ofDays(8),
+            )
+        restarted.poll()
+        assertEquals(1, messages(SCORES), "the recovery worker respects its per-poll budget")
+        restarted.poll()
+        assertEquals(2, messages(SCORES))
+        assertEquals(null, outbox.claim(Duration.ofMinutes(1)))
+    }
+
+    @Test
+    fun `scores missing during broker outage can be delivered after recovery`() {
+        val (matchId, players) = formRankedMatch()
+        nats.jetStreamManagement().deleteStream(SCORES)
+        assertTrue(results.applySubmitted(matchId, placements(players), "normal_finish").rated)
+        scoreWorker.poll()
+        assertEquals(null, outbox.claim(Duration.ofMinutes(1)), "failed publishes must back off")
+        expirePending()
+        nats.jetStreamManagement().addStream(stream(SCORES, "leaderboard.score.submitted.>"))
+        assertFalse(results.applySubmitted(matchId, placements(players), "normal_finish").applied)
+        drainUntilIdle()
+        assertEquals(2, messages(SCORES), "the committed scores must survive the outage")
+    }
+
+    private fun expirePending() {
+        database.connection.use { c ->
+            c.createStatement().use {
+                it.executeUpdate(
+                    "UPDATE score_delivery_outbox SET available_at = now() WHERE delivered_at IS NULL"
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `an ack lost after storage is recovered with the same revision and message id`() {
+        val (matchId, players) = formRankedMatch()
+        results.applySubmitted(matchId, placements(players), "normal_finish")
+        val lost = outbox.claim(Duration.ofMinutes(1))!!
+        assertTrue(leaderboard.submitScore(lost))
+        // Simulate process loss before the outbox learns about the ACK.
+        expirePending()
+        scoreWorker.poll()
+        assertFalse(outbox.complete(lost))
+        assertFalse(outbox.retry(lost, Duration.ZERO))
+        assertEquals(2, messages(SCORES))
+        val stored = nats.jetStreamManagement().getMessage(SCORES, 1)
+        val body = json.readTree(stored.data)
+        assertEquals(lost.revision, body["revision"].asLong())
+        assertEquals("$matchId:${lost.playerId}:duel", body["idempotencyKey"].asText())
+        assertEquals(body["idempotencyKey"].asText(), stored.headers?.getFirst("Nats-Msg-Id"))
+    }
 
     @Test
     fun `a result is queued at the edge and applied once by the writer`() {

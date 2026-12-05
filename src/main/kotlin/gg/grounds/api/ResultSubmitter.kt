@@ -19,9 +19,9 @@ data class SubmittedResult(val outcome: ResultOutcome, val queued: Boolean)
 /**
  * The regional side of a match result.
  *
- * Synchronous (the default), this is [ResultService.report]: ~3N+3 database round trips, plus the
- * leaderboard, while the game server waits. With `grounds.match.result.async` on, the result is
- * checked against the match record (one round trip, so a fabricated match is still a 404 and a
+ * Synchronous (the default), this is [ResultService.report]: the server waits for the result,
+ * ratings and pending score deliveries to commit. With `grounds.match.result.async` on, the result
+ * is checked against the match record (one round trip, so a fabricated match is still a 404 and a
  * stranger in the placements still a 403), the players' active match is cleared, and the result is
  * published to the region's JetStream buffer; the writer in core applies it within seconds.
  *
