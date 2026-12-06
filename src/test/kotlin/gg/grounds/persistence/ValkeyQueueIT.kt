@@ -1,10 +1,13 @@
 package gg.grounds.persistence
 
+import gg.grounds.allocator.AllocationWorker
 import gg.grounds.domain.MatchState
 import gg.grounds.domain.MatchTimeline
+import gg.grounds.domain.ModeConfig
 import gg.grounds.domain.ServerAssignment
 import gg.grounds.domain.Ticket
 import gg.grounds.domain.TicketState
+import gg.grounds.matcher.Matcher
 import io.quarkus.redis.datasource.RedisDataSource
 import io.quarkus.test.common.QuarkusTestResource
 import io.quarkus.test.common.QuarkusTestResourceLifecycleManager
@@ -12,6 +15,9 @@ import io.quarkus.test.junit.QuarkusTest
 import jakarta.inject.Inject
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -39,6 +45,10 @@ class ValkeyQueueIT {
 
     @Inject lateinit var redis: RedisDataSource
 
+    @Inject lateinit var matcher: Matcher
+
+    @Inject lateinit var allocator: AllocationWorker
+
     @BeforeEach
     fun clean() {
         redis.execute("FLUSHALL")
@@ -59,6 +69,322 @@ class ValkeyQueueIT {
             sigma = 8.33,
             enqueuedAt = Instant.now().minusSeconds(waitedSeconds),
         )
+
+    @Test
+    fun `a permanent mode matches fresh tickets behind 200 expired tickets`() {
+        val mode = ModeConfig(modeId = "duel", teamSize = 1, teamCount = 2)
+        queue.saveMode(mode)
+        expiredTickets(200)
+        val a = ticket(UUID.randomUUID().toString())
+        val b = ticket(UUID.randomUUID().toString())
+        assertTrue(queue.enqueue(a, TTL))
+        assertTrue(queue.enqueue(b, TTL))
+
+        matcher.tick()
+
+        assertFalse(queue.loadMode(mode.modeId)!!.leased)
+        assertEquals(TicketState.MATCHED, queue.findTicket(a.id)?.state)
+        assertEquals(queue.findTicket(a.id)?.matchId, queue.findTicket(b.id)?.matchId)
+        assertEquals(0, queue.queueDepth(mode.modeId))
+        assertEquals(0, redis.execute("ZCARD", ValkeyQueue.waitKey(mode.modeId)).toLong())
+    }
+
+    @Test
+    fun `successive bounded matcher ticks clear consecutive expired pages`() {
+        val mode = ModeConfig(modeId = "duel", teamSize = 1, teamCount = 2)
+        expiredTickets(805)
+        val a = ticket(UUID.randomUUID().toString())
+        val b = ticket(UUID.randomUUID().toString())
+        assertTrue(queue.enqueue(a, TTL))
+        assertTrue(queue.enqueue(b, TTL))
+
+        val now = Instant.now()
+        assertEquals(0, matcher.tickMode(mode, now))
+        assertEquals(407, queue.queueDepth(mode.modeId))
+        assertEquals(0, matcher.tickMode(mode, now))
+        assertEquals(7, queue.queueDepth(mode.modeId))
+        assertEquals(1, matcher.tickMode(mode, now))
+        assertEquals(0, queue.queueDepth(mode.modeId))
+    }
+
+    @Test
+    fun `a matcher tick cleans an expired ticket below the minimum match size`() {
+        val mode = ModeConfig(modeId = "duel", teamSize = 1, teamCount = 2)
+        expiredTickets(1)
+
+        assertEquals(0, matcher.tickMode(mode))
+        assertEquals(0, queue.queueDepth(mode.modeId))
+        assertEquals(0, redis.execute("ZCARD", ValkeyQueue.waitKey(mode.modeId)).toLong())
+    }
+
+    @Test
+    fun `parallel cleanup keeps tickets inserted during scans and allows only one claim`() {
+        val mode = ModeConfig(modeId = "duel", teamSize = 1, teamCount = 20)
+        val ghosts = expiredTickets(200)
+        val restored = ghosts.last()
+        val a = ticket("claim-a")
+        val b = ticket("claim-b")
+        assertTrue(queue.enqueue(a, TTL))
+        assertTrue(queue.enqueue(b, TTL))
+
+        val start = CountDownLatch(1)
+        Executors.newFixedThreadPool(4).use { workers ->
+            val scan =
+                workers.submit<Int> {
+                    start.await()
+                    matcher.tickMode(mode)
+                }
+            val enqueue =
+                workers.submit<Boolean> {
+                    start.await()
+                    queue.enqueue(restored, TTL)
+                }
+            val claims =
+                List(2) {
+                    workers.submit<Boolean> {
+                        start.await()
+                        queue.claim(
+                            UUID.randomUUID().toString(),
+                            mode.modeId,
+                            listOf(a.id, b.id),
+                            1,
+                            Instant.now(),
+                            TTL,
+                        )
+                    }
+                }
+
+            start.countDown()
+            assertEquals(0, scan.get(10, TimeUnit.SECONDS))
+            assertTrue(enqueue.get(10, TimeUnit.SECONDS))
+            assertEquals(1, claims.count { it.get(10, TimeUnit.SECONDS) })
+        }
+
+        assertEquals(listOf(restored.id), queue.queuedTicketIdsByWait(mode.modeId, 200))
+        assertEquals(1, queue.queueDepth(mode.modeId))
+        assertEquals(TicketState.QUEUED, queue.findTicket(restored.id)?.state)
+        assertEquals(queue.findTicket(a.id)?.matchId, queue.findTicket(b.id)?.matchId)
+    }
+
+    @Test
+    fun `the player guard expires at the ticket deadline and old callbacks preserve a new guard`() {
+        val first = ticket("ttl-player")
+        val playerGuard = ValkeyQueue.guardKey(first.playerId)
+        val ticketHash = ValkeyQueue.ticketKey(first.id)
+        assertTrue(queue.enqueue(first, TTL))
+        val deadline = redis.execute("PEXPIRETIME", ticketHash).toLong()
+        assertTrue(deadline > 0)
+        assertEquals(deadline, redis.execute("PEXPIRETIME", playerGuard).toLong())
+
+        // Simulate older data, or early ticket removal while the guard is still present.
+        redis.execute("PEXPIREAT", ticketHash, "1")
+        val replacement = ticket(first.playerId)
+        assertTrue(queue.enqueue(replacement, TTL))
+        assertFalse(queue.cancel(first.id, first.playerId, first.modeId))
+        assertEquals(replacement.id, redis.execute("GET", playerGuard).toString())
+        assertFalse(queue.enqueue(ticket(first.playerId), TTL))
+    }
+
+    @Test
+    fun `matcher ticks retire orphaned legacy guards and align guards for live legacy tickets`() {
+        val orphan = ValkeyQueue.guardKey("offline-player")
+        redis.execute("SET", orphan, "expired-ticket-id")
+        val live = ticket("legacy-player")
+        val liveGuard = ValkeyQueue.guardKey(live.playerId)
+        assertTrue(queue.enqueue(live, TTL))
+        redis.execute("PERSIST", liveGuard)
+        assertEquals(-1, redis.execute("PEXPIRETIME", liveGuard).toLong())
+        val deadline = redis.execute("PEXPIRETIME", ValkeyQueue.ticketKey(live.id)).toLong()
+
+        repeat(5) { matcher.tick() }
+
+        assertNull(redis.execute("GET", orphan))
+        assertEquals(live.id, redis.execute("GET", liveGuard).toString())
+        assertEquals(deadline, redis.execute("PEXPIRETIME", liveGuard).toLong())
+        assertFalse(queue.enqueue(ticket(live.playerId), TTL))
+    }
+
+    @Test
+    fun `completed allocations are removed and abandoned allocations can be reclaimed`() {
+        allocator.ensureGroup()
+        val abandonedMatch = enqueueAllocation()
+        val pending = allocationIds().single()
+        deliverAllocationsTo("aborted-worker", 1)
+        val newMatch = enqueueAllocation()
+
+        allocator.pump()
+
+        assertEquals(listOf(pending), allocationIds())
+        assertEquals(1, pendingAllocations())
+        assertEquals(MatchState.FORMED, queue.matchStatus(abandonedMatch).state)
+        assertEquals(MatchState.FAILED, queue.matchStatus(newMatch).state)
+
+        redis.execute(
+            "XCLAIM",
+            ValkeyQueue.ALLOC_STREAM,
+            ALLOCATORS,
+            "aborted-worker",
+            "0",
+            pending,
+            "IDLE",
+            "120000",
+        )
+        allocator.pump()
+
+        assertEquals(emptyList<String>(), allocationIds())
+        assertEquals(0, pendingAllocations())
+        assertEquals(MatchState.FAILED, queue.matchStatus(abandonedMatch).state)
+    }
+
+    @Test
+    fun `older completed allocations are cleared in batches past pending entries`() {
+        allocator.ensureGroup()
+        val pending = addAllocation()
+        val acknowledged = List(205) { addAllocation() }
+        deliverAllocationsTo("old-worker", 206)
+        redis.execute("XACK", ValkeyQueue.ALLOC_STREAM, ALLOCATORS, *acknowledged.toTypedArray())
+        assertEquals(1, pendingAllocations())
+
+        allocator.pump()
+        val afterFirstPump = allocationIds()
+        assertTrue(afterFirstPump.size in 2..205, "a bounded batch must remove part of the history")
+        assertEquals(pending, afterFirstPump.first())
+        repeat(30) { allocator.pump() }
+
+        assertEquals(listOf(pending), allocationIds())
+        assertEquals(1, pendingAllocations())
+    }
+
+    @Test
+    fun `another consumer group can still receive an allocation after the allocator acknowledges`() {
+        allocator.ensureGroup()
+        redis.execute("XGROUP", "CREATE", ValkeyQueue.ALLOC_STREAM, "observer", "0")
+        val entry = addAllocation()
+
+        allocator.pump()
+
+        assertEquals(0, pendingAllocations())
+        assertEquals(listOf(entry), allocationIds())
+        val delivered =
+            redis.execute(
+                "XREADGROUP",
+                "GROUP",
+                "observer",
+                "observer-worker",
+                "STREAMS",
+                ValkeyQueue.ALLOC_STREAM,
+                ">",
+            )
+        assertEquals(entry, delivered.get(ValkeyQueue.ALLOC_STREAM)[0][0].toString())
+    }
+
+    @Test
+    fun `a snapshot returns at most 200 valid tickets in wait order`() {
+        expiredTickets(200)
+        val now = Instant.now()
+        val waiting =
+            List(201) { index ->
+                ticket("snapshot-$index").copy(enqueuedAt = now.plusMillis(index.toLong())).also {
+                    assertTrue(queue.enqueue(it, TTL))
+                }
+            }
+
+        val snapshot = queue.snapshot("duel", limit = 200, scanLimit = 401)
+
+        assertEquals(waiting.take(200).map { it.id }, snapshot.map { it.id })
+        assertEquals(201, queue.queueDepth("duel"))
+        assertEquals(201, redis.execute("ZCARD", ValkeyQueue.waitKey("duel")).toLong())
+    }
+
+    @Test
+    fun `history cleanup keeps both pending and undelivered allocations`() {
+        allocator.ensureGroup()
+        val acknowledged = addAllocation()
+        val pending = addAllocation()
+        deliverAllocationsTo("old-worker", 2)
+        assertEquals(
+            1,
+            redis.execute("XACK", ValkeyQueue.ALLOC_STREAM, ALLOCATORS, acknowledged).toLong(),
+        )
+        val undelivered = addAllocation()
+
+        assertEquals("", queue.cleanAllocationHistory(ALLOCATORS, afterId = "", limit = 3))
+
+        assertEquals(listOf(pending, undelivered), allocationIds())
+        assertEquals(1, pendingAllocations())
+        deliverAllocationsTo("new-worker", 1)
+        assertEquals(2, pendingAllocations())
+    }
+
+    @Test
+    fun `reclaim checks past a page of pending allocations that are not idle yet`() {
+        allocator.ensureGroup()
+        List(105) { addAllocation() }
+        val strandedMatch = enqueueAllocation()
+        val strandedEntry = allocationIds().last()
+        deliverAllocationsTo("original-worker", 106)
+        redis.execute(
+            "XCLAIM",
+            ValkeyQueue.ALLOC_STREAM,
+            ALLOCATORS,
+            "original-worker",
+            "0",
+            strandedEntry,
+            "IDLE",
+            "120000",
+        )
+
+        allocator.pump()
+        assertEquals(MatchState.FORMED, queue.matchStatus(strandedMatch).state)
+        allocator.pump()
+
+        assertEquals(MatchState.FAILED, queue.matchStatus(strandedMatch).state)
+        assertEquals(105, pendingAllocations())
+        assertFalse(strandedEntry in allocationIds())
+    }
+
+    private fun expiredTickets(count: Int): List<Ticket> =
+        List(count) { index ->
+            val expired = ticket("expired-$index", waitedSeconds = 120)
+            assertTrue(queue.enqueue(expired, TTL))
+            // Expire the real hash through Valkey without sleeping.
+            redis.execute("PEXPIREAT", ValkeyQueue.ticketKey(expired.id), "1")
+            expired
+        }
+
+    private fun enqueueAllocation(): String {
+        val modeId = "unknown-${UUID.randomUUID()}"
+        val queued = ticket("player-$modeId", mode = modeId)
+        assertTrue(queue.enqueue(queued, TTL))
+        val matchId = UUID.randomUUID().toString()
+        assertTrue(queue.claim(matchId, modeId, listOf(queued.id), 1, Instant.now(), TTL))
+        return matchId
+    }
+
+    private fun addAllocation(): String =
+        redis.execute("XADD", ValkeyQueue.ALLOC_STREAM, "*", "matchId", "old").toString()
+
+    private fun deliverAllocationsTo(consumer: String, count: Int) {
+        redis.execute(
+            "XREADGROUP",
+            "GROUP",
+            ALLOCATORS,
+            consumer,
+            "COUNT",
+            count.toString(),
+            "STREAMS",
+            ValkeyQueue.ALLOC_STREAM,
+            ">",
+        )
+    }
+
+    private fun allocationIds(): List<String> {
+        val entries = redis.execute("XRANGE", ValkeyQueue.ALLOC_STREAM, "-", "+")
+        return (0 until entries.size()).map { entries[it][0].toString() }
+    }
+
+    private fun pendingAllocations(): Long =
+        redis.execute("XPENDING", ValkeyQueue.ALLOC_STREAM, ALLOCATORS)[0].toLong()
 
     @Test
     fun `a player may hold only one live ticket`() {
@@ -717,6 +1043,7 @@ class ValkeyQueueIT {
 
     companion object {
         private const val TTL = 3600L
+        private const val ALLOCATORS = "allocators"
     }
 
     /**

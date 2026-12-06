@@ -15,6 +15,7 @@ import gg.grounds.domain.TicketState
 import io.quarkus.redis.datasource.RedisDataSource
 import io.quarkus.redis.datasource.hash.HashCommands
 import io.quarkus.redis.datasource.sortedset.SortedSetCommands
+import io.vertx.mutiny.redis.client.Response
 import jakarta.annotation.PostConstruct
 import jakarta.enterprise.context.ApplicationScoped
 import jakarta.inject.Inject
@@ -26,7 +27,7 @@ import org.jboss.logging.Logger
  *
  * Every multi-key mutation runs as a Lua script, because Valkey executes those atomically. That is
  * the whole correctness story: two matchers racing on the same tickets cannot both win, so there is
- * no leader election, no distributed lock, and no in-memory state that a restart could lose.
+ * no leader election or distributed lock. Maintenance cursors can restart from the beginning.
  *
  * The scripts live in `src/main/resources/lua/` — read them before changing anything here. The
  * invariants they enforce (one live ticket per player, a ticket committed to at most one match, an
@@ -37,6 +38,9 @@ import org.jboss.logging.Logger
 class ValkeyQueue @Inject constructor(private val redis: RedisDataSource) {
 
     private lateinit var shas: Map<String, String>
+
+    private var legacyGuardCursor = "0"
+    private var legacyGuardPage = emptyList<String>()
 
     @PostConstruct
     fun loadScripts() {
@@ -53,14 +57,17 @@ class ValkeyQueue @Inject constructor(private val redis: RedisDataSource) {
             .bufferedReader()
             .readText()
 
-    private fun eval(script: String, keys: List<String>, args: List<String>): Long {
+    private fun eval(script: String, keys: List<String>, args: List<String>): Long =
+        evalResponse(script, keys, args).toLong()
+
+    private fun evalResponse(script: String, keys: List<String>, args: List<String>): Response {
         val argv = buildList {
             add(shas.getValue(script))
             add(keys.size.toString())
             addAll(keys)
             addAll(args)
         }
-        return redis.execute("EVALSHA", *argv.toTypedArray()).toLong()
+        return redis.execute("EVALSHA", *argv.toTypedArray())
     }
 
     /** @return false if the player already holds a live ticket. */
@@ -313,9 +320,10 @@ class ValkeyQueue @Inject constructor(private val redis: RedisDataSource) {
         hashes.hset(matchKey(matchId), mapOf("map" to address, "mapStrategy" to strategy))
     }
 
-    fun findTicket(id: String): Ticket? {
-        val h: Map<String, String> = hashes.hgetall(ticketKey(id))
-        if (h.isEmpty()) return null
+    fun findTicket(id: String): Ticket? =
+        hashes.hgetall(ticketKey(id)).takeIf { it.isNotEmpty() }?.let(::decodeTicket)
+
+    private fun decodeTicket(h: Map<String, String>): Ticket {
         val address = h["address"]
         val port = h["port"]?.toIntOrNull()
         val gsName = h["gsName"]
@@ -421,6 +429,64 @@ class ValkeyQueue @Inject constructor(private val redis: RedisDataSource) {
     /** Tickets waiting in a mode, oldest first. The oldest is the matcher's anchor. */
     fun queuedTicketIdsByWait(modeId: String, limit: Int): List<String> =
         sortedSets.zrange(waitKey(modeId), 0, (limit - 1).toLong())
+
+    /** The oldest valid tickets, pruning expired IDs from both indexes as we scan. */
+    fun snapshot(modeId: String, limit: Int, scanLimit: Int): List<Ticket> {
+        require(limit > 0 && scanLimit >= limit)
+        val reply =
+            evalResponse(
+                "queue_snapshot",
+                keys = listOf(ratingKey(modeId), waitKey(modeId)),
+                args = listOf(limit.toString(), scanLimit.toString()),
+            )
+        return (0 until reply.size()).map { index ->
+            val fields = reply[index]
+            decodeTicket(
+                (0 until fields.size() step 2).associate {
+                    fields[it].toString() to fields[it + 1].toString()
+                }
+            )
+        }
+    }
+
+    /** Called by the matcher tick to migrate a bounded set of guards from older versions. */
+    fun expireLegacyGuards(limit: Int) {
+        if (legacyGuardPage.isEmpty()) {
+            val reply =
+                redis.execute(
+                    "SCAN",
+                    legacyGuardCursor,
+                    "MATCH",
+                    "$GUARD_PREFIX*",
+                    "COUNT",
+                    limit.toString(),
+                )
+            legacyGuardCursor = reply[0].toString()
+            val keys = reply[1]
+            legacyGuardPage = (0 until keys.size()).map { keys[it].toString() }
+        }
+
+        // SCAN's COUNT is a hint. Retain the remainder so this tick still has a hard work limit.
+        val keys = legacyGuardPage.take(limit)
+        if (keys.isNotEmpty()) {
+            eval("expire_legacy_guards", keys, emptyList())
+            legacyGuardPage = legacyGuardPage.drop(keys.size)
+        }
+    }
+
+    /** Acknowledge one completed delivery and remove it when this is the stream's only group. */
+    fun completeAllocation(group: String, entryId: String) {
+        evalResponse("allocation_gc", keys = listOf(ALLOC_STREAM), args = listOf(group, entryId))
+    }
+
+    /** Walk older acknowledged entries and return the next exclusive cursor. */
+    fun cleanAllocationHistory(group: String, afterId: String, limit: Int): String =
+        evalResponse(
+                "allocation_gc",
+                keys = listOf(ALLOC_STREAM),
+                args = listOf(group, "", afterId, limit.toString()),
+            )
+            .toString()
 
     fun queueDepth(modeId: String): Long = sortedSets.zcard(ratingKey(modeId))
 
@@ -592,6 +658,9 @@ class ValkeyQueue @Inject constructor(private val redis: RedisDataSource) {
                 "upsert_mode",
                 "expire_mode",
                 "end_active",
+                "queue_snapshot",
+                "expire_legacy_guards",
+                "allocation_gc",
             )
 
         const val ALLOC_STREAM = "mm:alloc"
@@ -608,7 +677,9 @@ class ValkeyQueue @Inject constructor(private val redis: RedisDataSource) {
         /** Every mode this matchmaker knows about, so a restart does not silently drop a queue. */
         const val MODES_KEY = "mm:modes"
 
-        fun guardKey(playerId: String) = "mm:player:$playerId"
+        private const val GUARD_PREFIX = "mm:player:"
+
+        fun guardKey(playerId: String) = "$GUARD_PREFIX$playerId"
 
         /** The ticket of the match a player is playing; see assign.lua. */
         fun activeKey(playerId: String) = "mm:active:$playerId"

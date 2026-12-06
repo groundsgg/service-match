@@ -14,11 +14,17 @@ import java.sql.Timestamp
 import java.time.Instant
 import java.util.UUID
 import javax.sql.DataSource
+import org.eclipse.microprofile.config.inject.ConfigProperty
 import org.jboss.logging.Logger
 
 @ApplicationScoped
-class PostgresMatchRecordRepository @Inject constructor(private val dataSource: DataSource) :
-    MatchRecordRepository {
+class PostgresMatchRecordRepository
+@Inject
+constructor(
+    private val dataSource: DataSource,
+    @param:ConfigProperty(name = "grounds.match.leaderboard.transport")
+    private val transport: String,
+) : MatchRecordRepository {
 
     override fun recordMatch(
         matchId: UUID,
@@ -127,11 +133,24 @@ class PostgresMatchRecordRepository @Inject constructor(private val dataSource: 
                 return ResultOutcome(applied = false, rated = false)
             }
 
-            for (p in placements) {
+            for (p in placements.distinctBy { it.playerId }.sortedBy { it.playerId }) {
                 val transition = ratedUpdates[p.playerId]
                 insertRatingUpdate(c, matchId, p, transition)
                 if (transition != null) {
                     upsertRating(c, p.playerId, modeId, transition.after)
+                    // The rating row lock serializes revisions for this player and board through
+                    // commit.
+                    c.prepareStatement(
+                            "INSERT INTO score_delivery_outbox (match_id, player_id, board_id, score, transport) VALUES (?, ?, ?, ?, ?)"
+                        )
+                        .use { ps ->
+                            ps.setObject(1, matchId)
+                            ps.setObject(2, p.playerId)
+                            ps.setString(3, modeId)
+                            ps.setLong(4, transition.after.boardScore)
+                            ps.setString(5, transport)
+                            ps.executeUpdate()
+                        }
                 }
             }
 
