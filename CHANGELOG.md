@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.1](https://github.com/groundsgg/service-match/compare/v1.10.0...v1.10.1) (2026-12-06)
+
+
+### Bug Fixes
+
+* **match:** bound queue lifecycle and retain score deliveries ([d8fe7e6](https://github.com/groundsgg/service-match/commit/d8fe7e671c281014faca26af52585b60f5297c7e))
+
 ## [1.10.0](https://github.com/groundsgg/service-match/compare/v1.9.0...v1.10.0) (2026-11-01)
 
 
