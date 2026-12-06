@@ -1,6 +1,5 @@
 package gg.grounds.allocator
 
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.google.protobuf.InvalidProtocolBufferException
 import gg.grounds.domain.ServerAssignment
 import gg.grounds.events.NatsConnector
@@ -14,6 +13,7 @@ import java.time.Duration
 import java.time.Instant
 import org.eclipse.microprofile.config.inject.ConfigProperty
 import org.jboss.logging.Logger
+import tools.jackson.module.kotlin.jacksonObjectMapper
 
 /**
  * Tells a game server that a match is coming.

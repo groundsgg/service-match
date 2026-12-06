@@ -1,8 +1,5 @@
 package gg.grounds.persistence
 
-import com.fasterxml.jackson.databind.DeserializationFeature
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
-import com.fasterxml.jackson.module.kotlin.readValue
 import gg.grounds.domain.BandConfig
 import gg.grounds.domain.MatchState
 import gg.grounds.domain.MatchTimeline
@@ -15,12 +12,14 @@ import gg.grounds.domain.TicketState
 import io.quarkus.redis.datasource.RedisDataSource
 import io.quarkus.redis.datasource.hash.HashCommands
 import io.quarkus.redis.datasource.sortedset.SortedSetCommands
-import io.vertx.mutiny.redis.client.Response
+import io.vertx.redis.client.Response
 import jakarta.annotation.PostConstruct
 import jakarta.enterprise.context.ApplicationScoped
 import jakarta.inject.Inject
 import java.time.Instant
 import org.jboss.logging.Logger
+import tools.jackson.module.kotlin.jacksonObjectMapper
+import tools.jackson.module.kotlin.readValue
 
 /**
  * The queue spine.
@@ -641,8 +640,7 @@ class ValkeyQueue @Inject constructor(private val redis: RedisDataSource) {
 
     // Tolerant of fields it does not know, so a newer replica's metadata does not break an older
     // one mid-rollout.
-    private val json =
-        jacksonObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+    private val json = jacksonObjectMapper()
 
     companion object {
         private val log: Logger = Logger.getLogger(ValkeyQueue::class.java)

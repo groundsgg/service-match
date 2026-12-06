@@ -12,6 +12,7 @@ import gg.grounds.tracing.MatchTracing
 import io.quarkus.redis.client.RedisClientName
 import io.quarkus.redis.datasource.RedisDataSource
 import io.quarkus.scheduler.Scheduled
+import io.vertx.redis.client.Response
 import jakarta.enterprise.context.ApplicationScoped
 import jakarta.inject.Inject
 import java.time.Duration
@@ -131,7 +132,7 @@ constructor(
         }
     }
 
-    private fun handleEntry(entry: io.vertx.mutiny.redis.client.Response?) {
+    private fun handleEntry(entry: Response?) {
         val entryId = entry?.get(0)?.toString() ?: return
         val fields = entry.get(1) ?: return
 

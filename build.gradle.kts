@@ -47,7 +47,7 @@ dependencies {
     // Kotlin data classes as request bodies: without this module Jackson cannot
     // see constructor parameter names, so every field arrives null and a
     // non-null Kotlin property fails at construction rather than at validation.
-    implementation("com.fasterxml.jackson.module:jackson-module-kotlin")
+    implementation("tools.jackson.module:jackson-module-kotlin")
     implementation("io.quarkus:quarkus-jdbc-postgresql")
     implementation("io.quarkus:quarkus-flyway")
     implementation("io.quarkus:quarkus-kotlin")
@@ -101,7 +101,7 @@ dependencies {
     compileOnly("com.google.protobuf:protobuf-kotlin")
 
     testImplementation("io.quarkus:quarkus-junit5")
-    testImplementation("io.quarkus:quarkus-junit5-mockito")
+    testImplementation("io.quarkus:quarkus-junit-mockito")
     testImplementation("org.mockito.kotlin:mockito-kotlin:6.4.0")
     // Quarkus 3.40 moves to Testcontainers 2, which renamed these modules.
     // Versions come from the BOM; 1.21.5 of the old coordinates was never published.

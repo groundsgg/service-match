@@ -1,6 +1,5 @@
 package gg.grounds.leaderboard
 
-import com.fasterxml.jackson.databind.ObjectMapper
 import com.sun.net.httpserver.HttpServer
 import gg.grounds.persistence.ScoreDelivery
 import java.io.IOException
@@ -17,6 +16,7 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import tools.jackson.databind.ObjectMapper
 
 class LeaderboardClientTest {
     private val delivery =

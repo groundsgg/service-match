@@ -1,6 +1,5 @@
 package gg.grounds.events
 
-import com.fasterxml.jackson.databind.ObjectMapper
 import gg.grounds.domain.MatchRecordRepository
 import gg.grounds.domain.RatingRepository
 import gg.grounds.support.StreamInfra
@@ -18,6 +17,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import tools.jackson.databind.ObjectMapper
 
 /**
  * The core writer as deployed: `MATCH_ROLE=writer`, no Valkey reachable, leaderboard over
