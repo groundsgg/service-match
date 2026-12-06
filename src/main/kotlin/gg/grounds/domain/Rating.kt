@@ -5,6 +5,7 @@ import io.github.toveri.openskill.RateOptions
 import io.github.toveri.openskill.Rating as OsRating
 import io.github.toveri.openskill.models.PlackettLuce
 import jakarta.enterprise.context.ApplicationScoped
+import kotlin.math.roundToLong
 
 /** A player's skill estimate for one mode. */
 data class Rating(val mu: Double, val sigma: Double) {
@@ -15,6 +16,10 @@ data class Rating(val mu: Double, val sigma: Double) {
      */
     val display: Double
         get() = mu - 3 * sigma
+
+    /** Shift the conservative skill so a newcomer starts at 2500 on the board. */
+    val boardScore: Long
+        get() = ((display + 25.0) * 100).roundToLong().coerceAtLeast(0)
 }
 
 /** One team's players, in the placement they finished. */

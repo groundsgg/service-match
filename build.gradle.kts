@@ -68,7 +68,7 @@ dependencies {
     // ServiceAccount token (aud=grounds-services); WorkloadAuthenticator
     // verifies it against the cluster's JWKS, for both the REST filter and the
     // gRPC interceptor.
-    implementation("com.nimbusds:nimbus-jose-jwt:10.10")
+    implementation("com.nimbusds:nimbus-jose-jwt:10.11")
     // OpenTelemetry — server-side gRPC instrumentation + OTLP exporter
     // to Alloy. Auto-wired via @WithSpan on @Blocking methods and the
     // built-in gRPC server interceptor.
@@ -84,7 +84,7 @@ dependencies {
     // what decides whether the players are routed or requeued. Protobuf stays on
     // the wire — dropping gRPC is not the same as dropping protobuf, and both
     // sides already generate these messages from the same contract.
-    implementation("io.nats:jnats:2.26.4")
+    implementation("io.nats:jnats:2.27.0")
     // Currently on the classpath via quarkus-grpc; named explicitly so that
     // removing gRPC does not take the NATS payloads with it.
     implementation("com.google.protobuf:protobuf-java")

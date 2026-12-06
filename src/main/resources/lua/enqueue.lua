@@ -11,9 +11,8 @@
 -- it a player could sit in two queues and be committed to two matches at once.
 --
 -- Self-heal: if the guard points at a ticket that is gone or already terminal,
--- it is stale (a crash between the guard write and the ticket write, or a TTL
--- expiry) and we overwrite it. Refusing here instead would lock the player out
--- until the guard's own TTL ran down.
+-- it is stale and we overwrite it. A guard may outlive a ticket from before
+-- guards had their own TTL, or one removed earlier than its expiry.
 
 local guardKey  = KEYS[1]
 local ticketKey = KEYS[2]
@@ -62,6 +61,7 @@ if map ~= '' then
   redis.call('HSET', ticketKey, 'map', map)
 end
 redis.call('EXPIRE', ticketKey, ttl)
+redis.call('EXPIRE', guardKey, ttl)
 
 redis.call('ZADD', ratingZ, mu, ticketId)
 redis.call('ZADD', waitZ, nowMs, ticketId)

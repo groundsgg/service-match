@@ -24,7 +24,7 @@ ratings outlive the session that produced them. So:
 - **Ratings → the central services Postgres**, next to the durable player
   identity (Keycloak UUID).
 
-A match is *played* in an ephemeral vCluster, but *formed* and *rated*
+A match is _played_ in an ephemeral vCluster, but _formed_ and _rated_
 centrally.
 
 ## Correctness
@@ -129,7 +129,10 @@ runs in core and applies the stream through the same idempotent transaction
 (durable `match-writer`, one message in flight). It needs no Valkey or Agones:
 the matcher, allocator, watchdog and mode load are off in that role. With
 `MATCH_LEADERBOARD_TRANSPORT=jetstream` it publishes leaderboard scores to
-`LEADERBOARD_SCORES` instead of calling service-leaderboard over HTTP.
+`LEADERBOARD_SCORE_DELIVERIES` on `leaderboard.score.delivery.<boardId>`. Its
+file-backed work queue retains accepted scores until the consumer commits them.
+The 128 MiB queue rejects new messages when full. Their outbox rows remain
+pending until a later attempt receives a PubAck from the expected stream.
 
 Tests that need Postgres, Valkey or NATS start containers; set
 `TEST_POSTGRES_URL` (+ `TEST_POSTGRES_USER`/`_PASSWORD`), `TEST_VALKEY_URL`

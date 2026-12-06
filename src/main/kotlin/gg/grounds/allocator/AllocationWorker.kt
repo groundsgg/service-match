@@ -50,6 +50,8 @@ constructor(
     private val idleReclaimMs: Long,
 ) {
     private val consumerName: String = "allocator-${java.util.UUID.randomUUID()}"
+    private var reclaimCursor = "0-0"
+    private var historyCursor = ""
 
     fun ensureGroup() {
         try {
@@ -72,6 +74,7 @@ constructor(
             ensureGroup()
             reclaimStale()
             drainNew()
+            historyCursor = queue.cleanAllocationHistory(GROUP, historyCursor, HISTORY_BATCH)
         } catch (e: Exception) {
             log.error("Allocation pump failed", e)
         }
@@ -90,12 +93,13 @@ constructor(
                 GROUP,
                 consumerName,
                 idleReclaimMs.toString(),
-                "0",
+                reclaimCursor,
                 "COUNT",
                 BATCH.toString(),
-            )
-        // [cursor, entries, deleted]
-        val entries = reply?.get(1) ?: return
+            ) ?: return
+        // [cursor, entries, deleted]. Advance even if this page contained no idle entries.
+        reclaimCursor = reply[0].toString()
+        val entries = reply[1]
         for (i in 0 until entries.size()) {
             handleEntry(entries[i])
         }
@@ -391,12 +395,13 @@ constructor(
     }
 
     private fun ack(entryId: String) {
-        redis.execute("XACK", ValkeyQueue.ALLOC_STREAM, GROUP, entryId)
+        queue.completeAllocation(GROUP, entryId)
     }
 
     companion object {
         private val log: Logger = Logger.getLogger(AllocationWorker::class.java)
         private const val GROUP = "allocators"
         private const val BATCH = 10
+        private const val HISTORY_BATCH = 100
     }
 }

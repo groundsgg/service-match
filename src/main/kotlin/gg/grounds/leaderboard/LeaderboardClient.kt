@@ -2,6 +2,7 @@ package gg.grounds.leaderboard
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import gg.grounds.events.JetStreamPublisher
+import gg.grounds.persistence.ScoreDelivery
 import jakarta.annotation.PreDestroy
 import jakarta.enterprise.context.ApplicationScoped
 import jakarta.inject.Inject
@@ -15,18 +16,7 @@ import java.time.Duration
 import org.eclipse.microprofile.config.inject.ConfigProperty
 import org.jboss.logging.Logger
 
-/**
- * Writes rated results to service-leaderboard.
- *
- * service-match already computes the ratings, so this is the one place a gamemode's win never has
- * to know a leaderboard exists — see `ResultService.report`, which calls this after a rated result
- * has already been committed to Postgres.
- *
- * By the time this is called the result is the source of truth and is already durable. A
- * leaderboard that is down, slow, or rejects the call must not turn a real result into a failed one
- * — `submitScore` never throws, on purpose; every failure is logged and swallowed here rather than
- * left for the caller to remember to catch.
- */
+/** Sends a durable score over the deployment's configured transport. */
 @ApplicationScoped
 class LeaderboardClient
 @Inject
@@ -52,68 +42,39 @@ constructor(
     private val http: HttpClient = HttpClient.newHttpClient()
     private val json = ObjectMapper()
 
-    /**
-     * Submit one player's post-match score. `idempotencyKey` is the caller's job to make stable
-     * (`<matchId>:<playerId>`) — a retried ReportMatchResult must not double-count on the board any
-     * more than it double-counts the rating.
-     *
-     * Never throws — see the class doc. A caller that needs to know whether this actually landed
-     * has the wrong idea about what this call is for.
-     */
-    fun submitScore(boardId: String, playerId: String, score: Long, idempotencyKey: String) {
-        try {
-            val body =
-                json.writeValueAsString(
-                    mapOf(
-                        "playerId" to playerId,
-                        "score" to score,
-                        "mode" to "REPLACE",
-                        "idempotencyKey" to idempotencyKey,
-                    )
+    fun submitScore(delivery: ScoreDelivery): Boolean {
+        val body =
+            json.writeValueAsBytes(
+                mapOf(
+                    "playerId" to delivery.playerId.toString(),
+                    "score" to delivery.score,
+                    "mode" to "REPLACE",
+                    "idempotencyKey" to delivery.eventId,
+                    "revision" to delivery.revision,
                 )
-
-            // `jetstream`: the core writer has no route to a regional service-leaderboard, so it
-            // publishes the same body to LEADERBOARD_SCORES, where service-leaderboard's consumer
-            // applies it. The idempotency key doubles as the message id.
-            if (transport == "jetstream") {
-                val outcome =
-                    checkNotNull(stream) { "no JetStream publisher" }
-                        .publish(
-                            "$STREAM_SUBJECT_PREFIX$boardId",
-                            idempotencyKey,
-                            body.toByteArray(),
-                        )
-                if (outcome == JetStreamPublisher.Outcome.FAILED) {
-                    log.error(
-                        "Leaderboard publish failed, result stands regardless " +
-                            "(board=$boardId, player=$playerId)"
-                    )
-                }
-                return
-            }
-
-            val request =
-                HttpRequest.newBuilder(baseUri.resolve("/v1/leaderboards/$boardId/scores"))
-                    .timeout(Duration.ofMillis(deadlineMs))
-                    .header("Content-Type", "application/json")
-                    .apply { token()?.let { header("Authorization", "Bearer $it") } }
-                    .POST(HttpRequest.BodyPublishers.ofString(body))
-                    .build()
-
-            val response = http.send(request, HttpResponse.BodyHandlers.ofString())
-            if (response.statusCode() != 200) {
-                log.error(
-                    "Leaderboard submit rejected, result stands regardless " +
-                        "(board=$boardId, player=$playerId, status=${response.statusCode()})"
-                )
-            }
-        } catch (e: Exception) {
-            log.error(
-                "Leaderboard submit failed, result stands regardless " +
-                    "(board=$boardId, player=$playerId): ${e.message}",
-                e,
             )
+        if (transport == "jetstream") {
+            val outcome =
+                checkNotNull(stream).publishScore(delivery.boardId, delivery.eventId, body)
+            return outcome != JetStreamPublisher.Outcome.FAILED
         }
+        check(transport == "http") { "Unsupported leaderboard transport" }
+        val request =
+            HttpRequest.newBuilder(baseUri.resolve("/v1/leaderboards/${delivery.boardId}/scores"))
+                .timeout(Duration.ofMillis(deadlineMs))
+                .header("Content-Type", "application/json")
+                .apply { token()?.let { header("Authorization", "Bearer $it") } }
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body))
+                .build()
+        val response = http.send(request, HttpResponse.BodyHandlers.ofInputStream())
+        val status = response.body().use { response.statusCode() }
+        if (status != 200)
+            log.warnf(
+                "Score submission rejected (revision=%d, status=%d)",
+                delivery.revision,
+                status,
+            )
+        return status == 200
     }
 
     @PreDestroy
@@ -138,7 +99,6 @@ constructor(
 
     companion object {
         private const val DEFAULT_TOKEN_PATH = "/var/run/secrets/grounds/token"
-        private const val STREAM_SUBJECT_PREFIX = "leaderboard.score.submitted."
         private val log: Logger = Logger.getLogger(LeaderboardClient::class.java)
     }
 }

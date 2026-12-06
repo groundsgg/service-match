@@ -2,59 +2,54 @@ package gg.grounds.leaderboard
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.sun.net.httpserver.HttpServer
+import gg.grounds.persistence.ScoreDelivery
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import org.junit.jupiter.api.Assertions.assertDoesNotThrow
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
 
-/**
- * `submitScore` backs `ResultService.report`'s promise that a leaderboard outage never fails a
- * match result. The match result is already committed to Postgres by the time it is called; this is
- * the piece that has to swallow whatever service-leaderboard does to it.
- *
- * The request shape is pinned too. A leaderboard write is fire-and-forget by design, so a wrong
- * path or a dropped idempotency key produces no error anywhere — only a board that is quietly
- * missing scores, or counting them twice.
- */
 class LeaderboardClientTest {
+    private val delivery =
+        ScoreDelivery(
+            7,
+            UUID.randomUUID(),
+            UUID.randomUUID(),
+            "bedwars.solos",
+            1400,
+            1,
+            UUID.randomUUID(),
+        )
 
     @Test
-    fun `a leaderboard outage is logged and swallowed, never thrown`() {
-        val closedPort = closedTcpPort()
-        val client = LeaderboardClient("127.0.0.1:$closedPort", 500L)
+    fun `a disconnected destination signals failure to the worker`() {
+        val client = LeaderboardClient("127.0.0.1:${closedTcpPort()}", 500L)
         try {
-            assertDoesNotThrow {
-                client.submitScore(
-                    boardId = "duel",
-                    playerId = UUID.randomUUID().toString(),
-                    score = 1000L,
-                    idempotencyKey = "match:${UUID.randomUUID()}",
-                )
-            }
+            assertThrows<IOException> { client.submitScore(delivery) }
         } finally {
             client.close()
         }
     }
 
     @Test
-    fun `a rejection is swallowed just like an outage`() {
-        withServer(status = 500) { _, client ->
-            assertDoesNotThrow {
-                client.submitScore("duel", UUID.randomUUID().toString(), 10L, "key")
-            }
-        }
+    fun `a rejection leaves the delivery pending`() {
+        withServer(status = 500) { _, client -> assertFalse(client.submitScore(delivery)) }
     }
 
     @Test
     fun `the score is posted to the board's scores collection`() {
-        val player = UUID.randomUUID().toString()
+        val player = delivery.playerId.toString()
         withServer(status = 200) { received, client ->
-            client.submitScore("bedwars.solos", player, 1400L, "m1:$player")
+            assertTrue(client.submitScore(delivery))
 
             val request = received.poll(5, TimeUnit.SECONDS)
             assertNotNull(request, "no request reached the server")
@@ -67,7 +62,41 @@ class LeaderboardClientTest {
             // The rating is the player's standing, not a running total: a resubmitted result
             // must land on the same number rather than adding to it.
             assertEquals("REPLACE", body["mode"].asText())
-            assertEquals("m1:$player", body["idempotencyKey"].asText())
+            assertEquals(
+                "${delivery.matchId}:$player:bedwars.solos",
+                body["idempotencyKey"].asText(),
+            )
+            assertEquals(7, body["revision"].asLong())
+        }
+    }
+
+    @Test
+    fun `a committed status releases a partially written response body`() {
+        val headers = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            exchange.use {
+                it.requestBody.readAllBytes()
+                it.sendResponseHeaders(200, 4096)
+                it.responseBody.write(1)
+                it.responseBody.flush()
+                headers.countDown()
+                release.await(8, TimeUnit.SECONDS)
+            }
+        }
+        server.start()
+        val client = LeaderboardClient("127.0.0.1:${server.address.port}", 2000L)
+        Executors.newSingleThreadExecutor().use { worker ->
+            try {
+                val submitted = worker.submit<Boolean> { client.submitScore(delivery) }
+                assertTrue(headers.await(3, TimeUnit.SECONDS))
+                assertTrue(submitted.get(3, TimeUnit.SECONDS))
+            } finally {
+                release.countDown()
+                server.stop(0)
+                client.close()
+            }
         }
     }
 
