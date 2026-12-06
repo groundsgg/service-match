@@ -13,7 +13,8 @@ import org.jboss.logging.Logger
  * A JetStream publish that reports what happened instead of throwing.
  *
  * Every caller has something better to do on failure than to fail: the result path falls back to
- * applying synchronously, the leaderboard path logs. So the three outcomes are a value:
+ * applying synchronously, the score worker schedules another attempt. So the three outcomes are a
+ * value:
  * - [Outcome.STORED]: a stream acknowledged it.
  * - [Outcome.DUPLICATE]: a stream already had this message id, from an earlier attempt.
  * - [Outcome.FAILED]: nothing acknowledged it within the deadline: no stream for the subject (no

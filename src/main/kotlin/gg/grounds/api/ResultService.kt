@@ -9,12 +9,10 @@ import gg.grounds.domain.RatingRepository
 import gg.grounds.domain.RatingTransition
 import gg.grounds.domain.ResultOutcome
 import gg.grounds.domain.TeamResult
-import gg.grounds.leaderboard.LeaderboardClient
 import gg.grounds.persistence.ValkeyQueue
 import jakarta.enterprise.context.ApplicationScoped
 import jakarta.inject.Inject
 import java.util.UUID
-import kotlin.math.roundToLong
 import org.eclipse.microprofile.config.inject.ConfigProperty
 import org.jboss.logging.Logger
 
@@ -41,7 +39,6 @@ constructor(
     private val matches: MatchRecordRepository,
     private val ratings: RatingRepository,
     private val calculator: RatingCalculator,
-    private val leaderboard: LeaderboardClient,
     private val queue: ValkeyQueue,
     @param:ConfigProperty(name = "grounds.match.rating.default-mu") private val defaultMu: Double,
     @param:ConfigProperty(name = "grounds.match.rating.default-sigma")
@@ -138,24 +135,7 @@ constructor(
                 terminationReason = terminationReason,
             )
 
-        // Like the leaderboard below, this sits on top of a committed result.
         if (clearActive) clearActiveMatch(match)
-
-        // The result is already committed by the time we get here — applyResult
-        // has returned. The leaderboard is a nice-to-have on top of a result that
-        // is already the source of truth, so this stays outside any transaction:
-        // LeaderboardClient never throws, and even if it somehow did, this must
-        // not be allowed to undo what Postgres already has.
-        if (outcome.applied && outcome.rated) {
-            for ((playerId, transition) in transitions) {
-                leaderboard.submitScore(
-                    boardId = match.modeId,
-                    playerId = playerId.toString(),
-                    score = boardScore(transition.after),
-                    idempotencyKey = "$matchId:$playerId",
-                )
-            }
-        }
 
         return outcome
     }
@@ -187,25 +167,5 @@ constructor(
 
     companion object {
         private val log: Logger = Logger.getLogger(ResultService::class.java)
-
-        /** OpenSkill's default starting mu. A fresh player lands on 2500. */
-        private const val STARTING_MU = 25.0
     }
-
-    /**
-     * The number a player sees on the board.
-     *
-     * The rating itself is [Rating.display] — mu - 3*sigma, the value the model is 99.7% sure the
-     * player is at least worth. That is the right quantity to rank by, but it is centred on zero: a
-     * fresh player is exactly 0 and anyone below average is negative, which reads like a bug on a
-     * leaderboard. Shifting by the starting mu puts a newcomer at 2500 and makes the board look
-     * like every ladder anyone has ever seen. It is a pure display transform — strictly increasing,
-     * so it cannot change anybody's rank.
-     *
-     * Floored at zero rather than allowed to go negative: below this a player would have to be
-     * worse than mu = 0, which the model treats as barely possible, and a negative score buys
-     * nothing.
-     */
-    private fun boardScore(rating: Rating): Long =
-        ((rating.display + STARTING_MU) * 100).roundToLong().coerceAtLeast(0)
 }

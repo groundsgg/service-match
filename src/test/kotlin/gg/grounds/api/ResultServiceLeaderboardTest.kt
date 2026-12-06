@@ -2,158 +2,181 @@ package gg.grounds.api
 
 import gg.grounds.domain.MatchRecordRepository
 import gg.grounds.domain.PlayerPlacement
-import gg.grounds.domain.RatingCalculator
+import gg.grounds.domain.Rating
 import gg.grounds.domain.RatingRepository
-import gg.grounds.leaderboard.LeaderboardClient
-import gg.grounds.persistence.ValkeyQueue
+import gg.grounds.persistence.ScoreDelivery
+import gg.grounds.persistence.ScoreDeliveryOutbox
 import gg.grounds.persistence.ValkeyQueueIT
 import io.quarkus.test.common.QuarkusTestResource
 import io.quarkus.test.junit.QuarkusTest
 import jakarta.inject.Inject
-import java.net.ServerSocket
+import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import javax.sql.DataSource
 import kotlin.math.roundToLong
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
-import org.mockito.kotlin.any
-import org.mockito.kotlin.mock
-import org.mockito.kotlin.times
-import org.mockito.kotlin.verify
-import org.mockito.kotlin.verifyNoInteractions
+import org.junit.jupiter.api.assertThrows
 
-/**
- * The wiring between a rated result and service-leaderboard.
- *
- * service-match already computes the ratings, so this is the one place a gamemode's win never has
- * to know a leaderboard exists — and the one place that must never let a leaderboard problem turn
- * an already-committed result back into a failure.
- */
 @QuarkusTest
 @QuarkusTestResource(ValkeyQueueIT.PostgresResource::class)
 @QuarkusTestResource(ValkeyQueueIT.ValkeyResource::class)
 class ResultServiceLeaderboardTest {
-
     @Inject lateinit var matches: MatchRecordRepository
-
     @Inject lateinit var ratings: RatingRepository
+    @Inject lateinit var results: ResultService
+    @Inject lateinit var outbox: ScoreDeliveryOutbox
+    @Inject lateinit var database: DataSource
 
-    @Inject lateinit var calculator: RatingCalculator
+    private val placements =
+        listOf(PlayerPlacement(UUID.randomUUID(), 1), PlayerPlacement(UUID.randomUUID(), 2))
+    private val lease = Duration.ofMinutes(1)
 
-    @Inject lateinit var queue: ValkeyQueue
-
-    private fun formMatch(ranked: Boolean, vararg players: UUID): UUID {
-        val matchId = UUID.randomUUID()
-        matches.recordMatch(matchId, "duel", ranked, players.toList())
-        return matchId
-    }
-
-    private fun resultService(leaderboard: LeaderboardClient) =
-        ResultService(matches, ratings, calculator, leaderboard, queue, 25.0, 8.333333333333334)
-
-    @Test
-    fun `a rated result submits one score per player with the right board, score and idempotency key`() {
-        val leaderboard = mock<LeaderboardClient>()
-        val results = resultService(leaderboard)
-
-        val winner = UUID.randomUUID()
-        val loser = UUID.randomUUID()
-        val matchId = formMatch(ranked = true, winner, loser)
-
-        results.report(
-            matchId,
-            listOf(PlayerPlacement(winner, 1), PlayerPlacement(loser, 2)),
-            "normal_finish",
-        )
-
-        // Independently re-read what actually landed in Postgres, so this checks
-        // the call against the real post-match rating rather than a duplicated
-        // hard-coded expectation — a bug that sent the wrong player's rating, or
-        // the pre-update rating, would still be caught.
-        val winnerScore = conservativeScore(ratings.find(winner, "duel")!!.rating)
-        val loserScore = conservativeScore(ratings.find(loser, "duel")!!.rating)
-
-        verify(leaderboard).submitScore("duel", winner.toString(), winnerScore, "$matchId:$winner")
-        verify(leaderboard).submitScore("duel", loser.toString(), loserScore, "$matchId:$loser")
-        verify(leaderboard, times(2)).submitScore(any(), any(), any(), any())
-    }
-
-    @Test
-    fun `an unranked match never calls the leaderboard`() {
-        val leaderboard = mock<LeaderboardClient>()
-        val results = resultService(leaderboard)
-
-        val a = UUID.randomUUID()
-        val b = UUID.randomUUID()
-        val matchId = formMatch(ranked = false, a, b)
-
-        results.report(
-            matchId,
-            listOf(PlayerPlacement(a, 1), PlayerPlacement(b, 2)),
-            "normal_finish",
-        )
-
-        verifyNoInteractions(leaderboard)
-    }
-
-    @Test
-    fun `a replayed result does not resubmit to the leaderboard`() {
-        val leaderboard = mock<LeaderboardClient>()
-        val results = resultService(leaderboard)
-
-        val a = UUID.randomUUID()
-        val b = UUID.randomUUID()
-        val matchId = formMatch(ranked = true, a, b)
-        val placements = listOf(PlayerPlacement(a, 1), PlayerPlacement(b, 2))
-
-        results.report(matchId, placements, "normal_finish")
-        results.report(matchId, placements, "normal_finish")
-
-        verify(leaderboard, times(2)).submitScore(any(), any(), any(), any())
-    }
-
-    @Test
-    fun `a leaderboard outage does not fail ReportMatchResult`() {
-        // The real client, pointed at a port nothing is listening on — this
-        // exercises the actual swallow path end to end, not a stand-in for it.
-        val closedPort = ServerSocket(0).use { it.localPort }
-        val leaderboard = LeaderboardClient("127.0.0.1:$closedPort", 500L)
-        try {
-            val winner = UUID.randomUUID()
-            val loser = UUID.randomUUID()
-            val matchId = formMatch(ranked = true, winner, loser)
-
-            val outcome =
-                resultService(leaderboard)
-                    .report(
-                        matchId,
-                        listOf(PlayerPlacement(winner, 1), PlayerPlacement(loser, 2)),
-                        "normal_finish",
-                    )
-
-            assertTrue(outcome.applied, "the result must apply despite the leaderboard being down")
-            assertTrue(outcome.rated)
-            assertTrue(
-                ratings.find(winner, "duel")!!.rating.mu > 25.0,
-                "the rating still moved despite the outage",
-            )
-        } finally {
-            leaderboard.close()
+    @BeforeEach
+    fun clearOutbox() {
+        database.connection.use { c ->
+            c.createStatement().use { it.execute("TRUNCATE score_delivery_outbox") }
         }
     }
 
-    /**
-     * Mirrors ResultService.boardScore: the conservative rating, shifted by the starting mu so a
-     * fresh player reads 2500 instead of 0 and a below-average one is not negative. A pure display
-     * transform — it cannot reorder anybody.
-     */
-    private fun conservativeScore(rating: gg.grounds.domain.Rating): Long =
-        ((rating.display + 25.0) * 100).roundToLong().coerceAtLeast(0)
+    private fun form(ranked: Boolean = true): UUID =
+        UUID.randomUUID().also { id ->
+            matches.recordMatch(id, "duel", ranked, placements.map { it.playerId })
+        }
 
     @Test
-    fun `the board score is floored at zero rather than going negative`() {
-        // mu far below the floor: display = -50 - 3*8.333 = -75, +25 is still deeply negative.
-        val score = conservativeScore(gg.grounds.domain.Rating(mu = -50.0, sigma = 8.333))
-        assertEquals(0L, score)
+    fun `a ranked result queues the stored scores once even when replayed`() {
+        val id = form()
+        assertTrue(results.report(id, placements, "normal_finish").rated)
+        assertFalse(results.report(id, placements, "normal_finish").applied)
+        val deliveries = List(2) { outbox.claim(lease)!! }
+        assertEquals(placements.map { it.playerId }.toSet(), deliveries.map { it.playerId }.toSet())
+        for (row in deliveries) {
+            val rating = ratings.find(row.playerId, "duel")!!
+            assertEquals(1, rating.gamesPlayed)
+            assertEquals(((rating.rating.display + 25) * 100).roundToLong(), row.score)
+            assertEquals("$id:${row.playerId}:duel", row.eventId)
+        }
+        assertNull(outbox.claim(lease))
+    }
+
+    @Test
+    fun `a worker cannot claim a pending score for a different transport`() {
+        val first = form()
+        val second = form()
+        results.applySubmitted(first, placements, "normal_finish")
+        results.applySubmitted(second, placements, "normal_finish")
+        database.connection.use { c ->
+            c.prepareStatement(
+                    "UPDATE score_delivery_outbox SET transport = 'jetstream' WHERE match_id = ?"
+                )
+                .use {
+                    it.setObject(1, first)
+                    it.executeUpdate()
+                }
+        }
+        assertNull(outbox.claim(lease))
+        val core = ScoreDeliveryOutbox(database, "jetstream")
+        repeat(2) {
+            val delivery = core.claim(lease)!!
+            assertEquals(first, delivery.matchId)
+            assertTrue(core.complete(delivery))
+        }
+        assertNull(core.claim(lease))
+        assertEquals(second, outbox.claim(lease)!!.matchId)
+    }
+
+    @Test
+    fun `an unranked match has no pending scores`() {
+        assertFalse(results.report(form(false), placements, "normal_finish").rated)
+        assertNull(outbox.claim(lease))
+    }
+
+    @Test
+    fun `an outbox insert failure rolls back the result and all rating writes`() {
+        val id = form()
+        // Force a real constraint failure after the match is closed and the rating is written.
+        database.connection.use { c ->
+            c.prepareStatement(
+                    "INSERT INTO score_delivery_outbox (match_id, player_id, board_id, score, transport) VALUES (?, ?, 'duel', 1, 'http')"
+                )
+                .use {
+                    it.setObject(1, id)
+                    it.setObject(2, placements.maxOf { p -> p.playerId })
+                    it.executeUpdate()
+                }
+        }
+        assertThrows<Exception> { results.applySubmitted(id, placements, "normal_finish") }
+        assertFalse(matches.findMatch(id)!!.ended)
+        placements.forEach { assertNull(ratings.find(it.playerId, "duel")) }
+        val remaining = outbox.claim(lease)!!
+        assertEquals(1, remaining.score)
+        assertNull(outbox.claim(lease))
+    }
+
+    @Test
+    fun `concurrent claims fence owners and older retries block only their player and board`() {
+        val first = form()
+        val second = form()
+        results.applySubmitted(first, placements, "normal_finish")
+        results.applySubmitted(
+            second,
+            placements.reversed().mapIndexed { i, p -> p.copy(placement = i + 1) },
+            "normal_finish",
+        )
+
+        val start = CountDownLatch(1)
+        val claimed =
+            Executors.newFixedThreadPool(4).use { pool ->
+                val calls =
+                    List(8) {
+                        pool.submit<ScoreDelivery?> {
+                            start.await()
+                            outbox.claim(lease)
+                        }
+                    }
+                start.countDown()
+                calls.mapNotNull { it.get(10, TimeUnit.SECONDS) }
+            }
+        assertEquals(2, claimed.size)
+        assertEquals(setOf(first), claimed.map { it.matchId }.toSet())
+        val (failed, successful) = claimed
+        assertTrue(outbox.retry(failed, Duration.ofDays(1)))
+        assertTrue(outbox.complete(successful))
+        val next = outbox.claim(lease)!!
+        assertEquals(second, next.matchId)
+        assertEquals(successful.playerId, next.playerId)
+        assertTrue(next.revision > successful.revision)
+        assertTrue(outbox.complete(next))
+        assertNull(outbox.claim(lease))
+
+        database.connection.use { c ->
+            c.createStatement().use { s ->
+                s.executeUpdate(
+                    "UPDATE score_delivery_outbox SET available_at = now(), created_at = now() - interval '20 days', delivered_at = delivered_at - interval '20 days'"
+                )
+            }
+        }
+        assertEquals(1, outbox.prune(Duration.ofDays(8), 1))
+        assertEquals(1, outbox.prune(Duration.ofDays(8), 1))
+        assertTrue(outbox.oldestPendingSeconds() >= Duration.ofDays(20).seconds)
+        val retried = outbox.claim(lease)!!
+        assertEquals(failed.eventId, retried.eventId)
+        assertFalse(outbox.complete(failed))
+        assertFalse(outbox.retry(failed, Duration.ZERO))
+        assertTrue(outbox.complete(retried))
+        assertEquals(second, outbox.claim(lease)!!.matchId)
+    }
+
+    @Test
+    fun `board scores below the floor map to zero`() {
+        assertEquals(0, Rating(mu = -50.0, sigma = 8.333).boardScore)
     }
 }
