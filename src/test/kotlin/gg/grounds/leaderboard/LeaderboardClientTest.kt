@@ -8,6 +8,8 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -65,6 +67,36 @@ class LeaderboardClientTest {
                 body["idempotencyKey"].asText(),
             )
             assertEquals(7, body["revision"].asLong())
+        }
+    }
+
+    @Test
+    fun `a committed status releases a partially written response body`() {
+        val headers = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/") { exchange ->
+            exchange.use {
+                it.requestBody.readAllBytes()
+                it.sendResponseHeaders(200, 4096)
+                it.responseBody.write(1)
+                it.responseBody.flush()
+                headers.countDown()
+                release.await(8, TimeUnit.SECONDS)
+            }
+        }
+        server.start()
+        val client = LeaderboardClient("127.0.0.1:${server.address.port}", 2000L)
+        Executors.newSingleThreadExecutor().use { worker ->
+            try {
+                val submitted = worker.submit<Boolean> { client.submitScore(delivery) }
+                assertTrue(headers.await(3, TimeUnit.SECONDS))
+                assertTrue(submitted.get(3, TimeUnit.SECONDS))
+            } finally {
+                release.countDown()
+                server.stop(0)
+                client.close()
+            }
         }
     }
 

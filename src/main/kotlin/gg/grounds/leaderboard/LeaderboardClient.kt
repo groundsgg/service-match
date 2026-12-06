@@ -55,8 +55,7 @@ constructor(
             )
         if (transport == "jetstream") {
             val outcome =
-                checkNotNull(stream)
-                    .publish("$STREAM_SUBJECT_PREFIX${delivery.boardId}", delivery.eventId, body)
+                checkNotNull(stream).publishScore(delivery.boardId, delivery.eventId, body)
             return outcome != JetStreamPublisher.Outcome.FAILED
         }
         check(transport == "http") { "Unsupported leaderboard transport" }
@@ -67,7 +66,8 @@ constructor(
                 .apply { token()?.let { header("Authorization", "Bearer $it") } }
                 .POST(HttpRequest.BodyPublishers.ofByteArray(body))
                 .build()
-        val status = http.send(request, HttpResponse.BodyHandlers.discarding()).statusCode()
+        val response = http.send(request, HttpResponse.BodyHandlers.ofInputStream())
+        val status = response.body().use { response.statusCode() }
         if (status != 200)
             log.warnf(
                 "Score submission rejected (revision=%d, status=%d)",
@@ -99,7 +99,6 @@ constructor(
 
     companion object {
         private const val DEFAULT_TOKEN_PATH = "/var/run/secrets/grounds/token"
-        private const val STREAM_SUBJECT_PREFIX = "leaderboard.score.submitted."
         private val log: Logger = Logger.getLogger(LeaderboardClient::class.java)
     }
 }

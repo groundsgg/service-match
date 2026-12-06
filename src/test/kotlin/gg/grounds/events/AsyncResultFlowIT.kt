@@ -15,6 +15,7 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import io.nats.client.Connection
 import io.nats.client.Nats
 import io.nats.client.api.DiscardPolicy
+import io.nats.client.api.RetentionPolicy
 import io.nats.client.api.StorageType
 import io.nats.client.api.StreamConfiguration
 import io.nats.client.impl.Headers
@@ -59,6 +60,7 @@ class AsyncResultFlowIT {
                 "grounds.match.result.consumer.stream" to STREAM,
                 "grounds.match.result.consumer.retry-delay" to "200ms",
                 "grounds.match.leaderboard.transport" to "jetstream",
+                "grounds.match.score-delivery.stream" to SCORES,
                 "grounds.match.score-delivery.retry-delay" to "5m",
             )
     }
@@ -93,7 +95,7 @@ class AsyncResultFlowIT {
         val jsm = nats.jetStreamManagement()
         listOf(STREAM, SCORES).forEach { runCatching { jsm.deleteStream(it) } }
         jsm.addStream(stream(STREAM, MatchResultSubmitted.SUBJECT))
-        jsm.addStream(stream(SCORES, "leaderboard.score.submitted.>"))
+        jsm.addStream(scoreStream())
     }
 
     @AfterEach
@@ -111,6 +113,16 @@ class AsyncResultFlowIT {
             .maxBytes(maxBytes)
             .discardPolicy(DiscardPolicy.New)
             .duplicateWindow(Duration.ofMinutes(10))
+            .build()
+
+    private fun scoreStream() =
+        StreamConfiguration.builder()
+            .name(SCORES)
+            .subjects(ScoreDeliveryStream.SUBJECT)
+            .storageType(StorageType.File)
+            .retentionPolicy(RetentionPolicy.WorkQueue)
+            .discardPolicy(DiscardPolicy.New)
+            .maxBytes(128 * 1024 * 1024L)
             .build()
 
     private fun formRankedMatch(): Pair<UUID, List<UUID>> {
@@ -171,10 +183,45 @@ class AsyncResultFlowIT {
         scoreWorker.poll()
         assertEquals(null, outbox.claim(Duration.ofMinutes(1)), "failed publishes must back off")
         expirePending()
-        nats.jetStreamManagement().addStream(stream(SCORES, "leaderboard.score.submitted.>"))
+        nats.jetStreamManagement().addStream(scoreStream())
         assertFalse(results.applySubmitted(matchId, placements(players), "normal_finish").applied)
         drainUntilIdle()
         assertEquals(2, messages(SCORES), "the committed scores must survive the outage")
+    }
+
+    @Test
+    fun `an unsafe named stream and a misrouted publish leave ownership in Postgres`() {
+        val js = nats.jetStreamManagement()
+        js.deleteStream(SCORES)
+        // A pre-existing limits stream has the expected name and subject and would accept a
+        // publish.
+        js.addStream(stream(SCORES, ScoreDeliveryStream.SUBJECT))
+        val (matchId, players) = formRankedMatch()
+        results.applySubmitted(matchId, placements(players), "normal_finish")
+        val connector = NatsConnector(StreamInfra.natsUrl(), 1, 1, "/nonexistent")
+        val coldPublisher = JetStreamPublisher(connector, Duration.ofSeconds(1), SCORES)
+        val sender = LeaderboardClient("localhost:1", 1000, "jetstream", coldPublisher)
+        try {
+            val row = outbox.claim(Duration.ofMinutes(1))!!
+            assertFalse(sender.submitScore(row))
+            assertEquals(0, messages(SCORES))
+            js.deleteStream(SCORES)
+            js.addStream(scoreStream())
+            assertTrue(sender.submitScore(row))
+            // Even within the validation cache period a different stream cannot issue our PubAck.
+            js.deleteStream(SCORES)
+            js.addStream(stream("SCORE_MISROUTED_TEST", ScoreDeliveryStream.SUBJECT))
+            try {
+                assertFalse(sender.submitScore(row))
+                assertEquals(0, messages("SCORE_MISROUTED_TEST"))
+                assertTrue(outbox.retry(row, Duration.ZERO))
+            } finally {
+                js.deleteStream("SCORE_MISROUTED_TEST")
+            }
+        } finally {
+            sender.close()
+            connector.connection()?.close()
+        }
     }
 
     private fun expirePending() {
@@ -384,6 +431,6 @@ class AsyncResultFlowIT {
 
     private companion object {
         const val STREAM = "MATCH_RESULTS_TEST"
-        const val SCORES = "LEADERBOARD_SCORES_TEST"
+        const val SCORES = "LEADERBOARD_SCORE_DELIVERIES_TEST"
     }
 }
