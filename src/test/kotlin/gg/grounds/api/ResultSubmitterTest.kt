@@ -1,7 +1,5 @@
 package gg.grounds.api
 
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
-import com.fasterxml.jackson.module.kotlin.readValue
 import gg.grounds.MatchRole
 import gg.grounds.domain.MatchRecord
 import gg.grounds.domain.PlayerPlacement
@@ -24,6 +22,8 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
+import tools.jackson.module.kotlin.jacksonObjectMapper
+import tools.jackson.module.kotlin.readValue
 
 /** Which path a reported result takes at the edge, and what the reporter is told. */
 class ResultSubmitterTest {

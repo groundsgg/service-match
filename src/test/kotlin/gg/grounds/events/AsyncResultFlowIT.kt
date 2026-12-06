@@ -1,6 +1,5 @@
 package gg.grounds.events
 
-import com.fasterxml.jackson.databind.ObjectMapper
 import gg.grounds.api.ResultService
 import gg.grounds.api.ResultSubmitter
 import gg.grounds.api.UnknownMatchException
@@ -36,6 +35,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import tools.jackson.databind.ObjectMapper
 
 /**
  * The asynchronous result path end to end, against a real JetStream, Postgres and Valkey: the

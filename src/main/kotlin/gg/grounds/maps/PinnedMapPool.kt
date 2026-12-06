@@ -1,6 +1,5 @@
 package gg.grounds.maps
 
-import com.fasterxml.jackson.databind.ObjectMapper
 import jakarta.enterprise.context.ApplicationScoped
 import jakarta.inject.Inject
 import java.net.URI
@@ -12,6 +11,7 @@ import java.time.Duration
 import java.time.Instant
 import org.eclipse.microprofile.config.inject.ConfigProperty
 import org.jboss.logging.Logger
+import tools.jackson.databind.ObjectMapper
 
 /**
  * The maps pinned for this environment, read from the CDN pin file

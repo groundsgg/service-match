@@ -1,6 +1,5 @@
 package gg.grounds.leaderboard
 
-import com.fasterxml.jackson.databind.ObjectMapper
 import gg.grounds.events.JetStreamPublisher
 import gg.grounds.persistence.ScoreDelivery
 import jakarta.annotation.PreDestroy
@@ -15,6 +14,7 @@ import java.nio.file.Path
 import java.time.Duration
 import org.eclipse.microprofile.config.inject.ConfigProperty
 import org.jboss.logging.Logger
+import tools.jackson.databind.ObjectMapper
 
 /** Sends a durable score over the deployment's configured transport. */
 @ApplicationScoped

@@ -1,6 +1,5 @@
 package gg.grounds.api
 
-import com.fasterxml.jackson.databind.ObjectMapper
 import gg.grounds.domain.PlayerPlacement
 import gg.grounds.domain.ResultOutcome
 import gg.grounds.events.JetStreamPublisher
@@ -12,6 +11,7 @@ import java.time.Instant
 import java.util.UUID
 import org.eclipse.microprofile.config.inject.ConfigProperty
 import org.jboss.logging.Logger
+import tools.jackson.databind.ObjectMapper
 
 /** What `POST …/result` answers: the outcome, and whether it is still on its way to the ladder. */
 data class SubmittedResult(val outcome: ResultOutcome, val queued: Boolean)

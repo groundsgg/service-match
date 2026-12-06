@@ -1,6 +1,5 @@
 package gg.grounds.events
 
-import com.fasterxml.jackson.databind.ObjectMapper
 import gg.grounds.api.NotInMatchException
 import gg.grounds.api.ResultService
 import gg.grounds.api.UnknownMatchException
@@ -18,6 +17,7 @@ import java.time.Duration
 import java.util.UUID
 import org.eclipse.microprofile.config.inject.ConfigProperty
 import org.jboss.logging.Logger
+import tools.jackson.databind.ObjectMapper
 
 /**
  * The core writer: applies results from the MATCH_RESULTS stream.
