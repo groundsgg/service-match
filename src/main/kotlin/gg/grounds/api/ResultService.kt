@@ -12,6 +12,7 @@ import gg.grounds.domain.TeamResult
 import gg.grounds.persistence.ValkeyQueue
 import jakarta.enterprise.context.ApplicationScoped
 import jakarta.inject.Inject
+import java.time.Instant
 import java.util.UUID
 import org.eclipse.microprofile.config.inject.ConfigProperty
 import org.jboss.logging.Logger
@@ -49,6 +50,7 @@ constructor(
         matchId: UUID,
         placements: List<PlayerPlacement>,
         terminationReason: String,
+        submittedAt: Instant = Instant.now(),
     ): ResultOutcome {
         val match = validate(matchId, placements)
 
@@ -58,7 +60,13 @@ constructor(
             return ResultOutcome(applied = false, rated = false)
         }
 
-        return apply(match, placements, terminationReason, clearActive = true)
+        return apply(
+            match,
+            placements,
+            terminationReason,
+            clearActive = true,
+            endedAt = submittedAt,
+        )
     }
 
     /**
@@ -72,12 +80,19 @@ constructor(
         matchId: UUID,
         placements: List<PlayerPlacement>,
         terminationReason: String,
+        submittedAt: Instant = Instant.now(),
     ): ResultOutcome {
         val match = validate(matchId, placements)
         if (match.ended) {
             return ResultOutcome(applied = false, rated = false)
         }
-        return apply(match, placements, terminationReason, clearActive = false)
+        return apply(
+            match,
+            placements,
+            terminationReason,
+            clearActive = false,
+            endedAt = submittedAt,
+        )
     }
 
     /**
@@ -111,6 +126,7 @@ constructor(
         placements: List<PlayerPlacement>,
         terminationReason: String,
         clearActive: Boolean,
+        endedAt: Instant,
     ): ResultOutcome {
         val matchId = match.matchId
 
@@ -133,6 +149,7 @@ constructor(
                 placements = placements,
                 ratedUpdates = transitions,
                 terminationReason = terminationReason,
+                endedAt = endedAt,
             )
 
         if (clearActive) clearActiveMatch(match)

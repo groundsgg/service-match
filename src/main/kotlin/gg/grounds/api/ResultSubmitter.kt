@@ -45,8 +45,9 @@ constructor(
         placements: List<PlayerPlacement>,
         terminationReason: String,
     ): SubmittedResult {
+        val submittedAt = Instant.now()
         if (!async) {
-            return synchronous(matchId, placements, terminationReason, path = "sync")
+            return synchronous(matchId, placements, terminationReason, submittedAt, path = "sync")
         }
 
         val match = results.validate(matchId, placements)
@@ -58,7 +59,13 @@ constructor(
             log.warn(
                 "Mode id is not a subject token, applying synchronously (mode=${match.modeId})"
             )
-            return synchronous(matchId, placements, terminationReason, path = "sync_fallback")
+            return synchronous(
+                matchId,
+                placements,
+                terminationReason,
+                submittedAt,
+                path = "sync_fallback",
+            )
         }
 
         val event =
@@ -70,7 +77,7 @@ constructor(
                         MatchResultSubmitted.Placement(it.playerId.toString(), it.placement)
                     },
                 terminationReason = terminationReason,
-                submittedAt = Instant.now().toString(),
+                submittedAt = submittedAt.toString(),
             )
         val published =
             publisher.publish(
@@ -99,7 +106,13 @@ constructor(
                 log.warn(
                     "Result not acknowledged by the stream, applying synchronously (match=$matchId)"
                 )
-                synchronous(matchId, placements, terminationReason, path = "sync_fallback")
+                synchronous(
+                    matchId,
+                    placements,
+                    terminationReason,
+                    submittedAt,
+                    path = "sync_fallback",
+                )
             }
         }
     }
@@ -108,9 +121,10 @@ constructor(
         matchId: UUID,
         placements: List<PlayerPlacement>,
         terminationReason: String,
+        submittedAt: Instant,
         path: String,
     ): SubmittedResult {
-        val outcome = results.report(matchId, placements, terminationReason)
+        val outcome = results.report(matchId, placements, terminationReason, submittedAt)
         count(path)
         return SubmittedResult(outcome, queued = false)
     }
