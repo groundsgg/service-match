@@ -22,6 +22,7 @@ class PostgresMatchRecordRepository
 @Inject
 constructor(
     private val dataSource: DataSource,
+    private val goals: DailyGoals,
     @param:ConfigProperty(name = "grounds.match.leaderboard.transport")
     private val transport: String,
 ) : MatchRecordRepository {
@@ -106,6 +107,7 @@ constructor(
         placements: List<PlayerPlacement>,
         ratedUpdates: Map<UUID, RatingTransition>,
         terminationReason: String,
+        endedAt: Instant,
     ): ResultOutcome {
         // JTA owns the transaction (@Transactional); touching autoCommit or
         // committing by hand here throws. It also means a thrown exception rolls
@@ -122,7 +124,7 @@ constructor(
                             "WHERE match_id = ? AND ended_at IS NULL"
                     )
                     .use { ps ->
-                        ps.setTimestamp(1, Timestamp.from(Instant.now()))
+                        ps.setTimestamp(1, Timestamp.from(endedAt))
                         ps.setString(2, terminationReason)
                         ps.setObject(3, matchId)
                         ps.executeUpdate()
@@ -154,6 +156,7 @@ constructor(
                 }
             }
 
+            goals.record(c, matchId, modeId, placements, terminationReason, endedAt)
             return ResultOutcome(applied = true, rated = ratedUpdates.isNotEmpty())
         }
     }

@@ -36,7 +36,8 @@ class ResultSubmitterTest {
 
     private val results: ResultService = mock {
         on { validate(any(), any()) } doReturn record
-        on { report(any(), any(), any()) } doReturn ResultOutcome(applied = true, rated = true)
+        on { report(any(), any(), any(), any()) } doReturn
+            ResultOutcome(applied = true, rated = true)
     }
     private val publisher: JetStreamPublisher = mock()
     private val json = jacksonObjectMapper()
@@ -50,7 +51,7 @@ class ResultSubmitterTest {
 
         assertFalse(submitted.queued)
         assertTrue(submitted.outcome.applied)
-        verify(results).report(matchId, placements, "normal_finish")
+        verify(results).report(eq(matchId), eq(placements), eq("normal_finish"), any())
         verify(publisher, never()).publish(any(), any(), any())
     }
 
@@ -63,7 +64,7 @@ class ResultSubmitterTest {
         assertTrue(submitted.queued)
         assertTrue(submitted.outcome.applied)
         assertTrue(submitted.outcome.rated)
-        verify(results, never()).report(any(), any(), any())
+        verify(results, never()).report(any(), any(), any(), any())
         verify(results).clearActiveMatch(record)
 
         val subject = argumentCaptor<String>()
@@ -87,7 +88,7 @@ class ResultSubmitterTest {
 
         assertTrue(submitted.queued)
         assertFalse(submitted.outcome.applied)
-        verify(results, never()).report(any(), any(), any())
+        verify(results, never()).report(any(), any(), any(), any())
     }
 
     @Test
@@ -98,7 +99,16 @@ class ResultSubmitterTest {
 
         assertFalse(submitted.queued)
         assertTrue(submitted.outcome.applied)
-        verify(results).report(matchId, placements, "normal_finish")
+        val body = argumentCaptor<ByteArray>()
+        verify(publisher).publish(any(), any(), body.capture())
+        val event = json.readValue<MatchResultSubmitted>(body.firstValue)
+        verify(results)
+            .report(
+                matchId,
+                placements,
+                "normal_finish",
+                java.time.Instant.parse(event.submittedAt),
+            )
     }
 
     @Test
@@ -109,7 +119,7 @@ class ResultSubmitterTest {
 
         assertFalse(submitted.outcome.applied)
         verify(publisher, never()).publish(any(), any(), any())
-        verify(results, never()).report(any(), any(), any())
+        verify(results, never()).report(any(), any(), any(), any())
     }
 
     @Test
@@ -137,7 +147,7 @@ class ResultSubmitterTest {
 
         assertFalse(submitted.queued)
         verify(publisher, never()).publish(any(), any(), any())
-        verify(results).report(matchId, placements, "normal_finish")
+        verify(results).report(eq(matchId), eq(placements), eq("normal_finish"), any())
     }
 
     @Test

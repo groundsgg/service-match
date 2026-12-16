@@ -804,7 +804,7 @@ class MatchRestApiTest {
     @Test
     fun `a rated result answers applied and rated`() {
         val matchId = UUID.randomUUID()
-        whenever(results.report(eq(matchId), any(), eq("normal_finish")))
+        whenever(results.report(eq(matchId), any(), eq("normal_finish"), any()))
             .thenReturn(ResultOutcome(applied = true, rated = true))
 
         given()
@@ -820,7 +820,7 @@ class MatchRestApiTest {
     @Test
     fun `a blank termination reason falls back to normal_finish`() {
         val matchId = UUID.randomUUID()
-        whenever(results.report(eq(matchId), any(), eq("normal_finish")))
+        whenever(results.report(eq(matchId), any(), eq("normal_finish"), any()))
             .thenReturn(ResultOutcome(applied = true, rated = false))
 
         given()
@@ -834,7 +834,7 @@ class MatchRestApiTest {
     @Test
     fun `a result for a match we never formed is 404`() {
         val matchId = UUID.randomUUID()
-        whenever(results.report(eq(matchId), any(), any()))
+        whenever(results.report(eq(matchId), any(), any(), any()))
             .thenThrow(UnknownMatchException(matchId.toString()))
 
         given()
@@ -850,7 +850,7 @@ class MatchRestApiTest {
     fun `naming a player who was not in the match is 403`() {
         // Anything softer would let a gamemode move any player's rating at will.
         val matchId = UUID.randomUUID()
-        whenever(results.report(eq(matchId), any(), any()))
+        whenever(results.report(eq(matchId), any(), any(), any()))
             .thenThrow(NotInMatchException(PLAYER, matchId))
 
         given()

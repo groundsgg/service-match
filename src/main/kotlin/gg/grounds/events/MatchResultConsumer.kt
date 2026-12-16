@@ -14,6 +14,7 @@ import io.quarkus.scheduler.Scheduled
 import jakarta.enterprise.context.ApplicationScoped
 import jakarta.inject.Inject
 import java.time.Duration
+import java.time.Instant
 import java.util.UUID
 import org.eclipse.microprofile.config.inject.ConfigProperty
 import org.jboss.logging.Logger
@@ -149,6 +150,16 @@ constructor(
                 )
                 return Outcome.INVALID
             }
+        val submittedAt =
+            try {
+                Instant.parse(event.submittedAt)
+            } catch (_: java.time.format.DateTimeParseException) {
+                LOG.errorf(
+                    "Match result rejected (subject=%s, reason=invalid_submission_time)",
+                    subject,
+                )
+                return Outcome.INVALID
+            }
         val parsed =
             try {
                 UUID.fromString(event.matchId) to
@@ -165,7 +176,8 @@ constructor(
             return Outcome.INVALID
         }
         return try {
-            val outcome = results.applySubmitted(matchId, placements, event.terminationReason)
+            val outcome =
+                results.applySubmitted(matchId, placements, event.terminationReason, submittedAt)
             if (outcome.applied) Outcome.APPLIED else Outcome.ALREADY_APPLIED
         } catch (error: UnknownMatchException) {
             LOG.errorf("Discarding a result for a match that was never formed (match=%s)", matchId)

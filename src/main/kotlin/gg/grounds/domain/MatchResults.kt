@@ -1,5 +1,6 @@
 package gg.grounds.domain
 
+import java.time.Instant
 import java.util.UUID
 
 /** How a player finished. 1-based, lower is better; ties repeat a value. */
@@ -45,6 +46,7 @@ interface MatchRecordRepository {
         placements: List<PlayerPlacement>,
         ratedUpdates: Map<UUID, RatingTransition>,
         terminationReason: String,
+        endedAt: Instant,
     ): ResultOutcome
 }
 
