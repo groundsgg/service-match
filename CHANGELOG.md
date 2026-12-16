@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.11.0](https://github.com/groundsgg/service-match/compare/v1.10.0...v1.11.0) (2026-12-16)
+
+
+### Features
+
+* **match:** credit daily goals atomically with match results ([#111](https://github.com/groundsgg/service-match/issues/111)) ([e8c3359](https://github.com/groundsgg/service-match/commit/e8c3359e251eefdf81d250ddfee38fff7b77a694))
+
+
+### Bug Fixes
+
+* **match:** bound queue lifecycle and retain score deliveries ([d8fe7e6](https://github.com/groundsgg/service-match/commit/d8fe7e671c281014faca26af52585b60f5297c7e))
+
 ## [1.10.0](https://github.com/groundsgg/service-match/compare/v1.9.0...v1.10.0) (2026-11-01)
 
 
